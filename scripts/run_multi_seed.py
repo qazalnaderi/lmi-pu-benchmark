@@ -1,7 +1,7 @@
 import subprocess
 import re
-from pathlib import Path
 import sys
+
 
 SEEDS = [
     42,
@@ -26,16 +26,17 @@ def run_seed(seed):
     print("=" * 80)
 
     result = subprocess.run(
-    [
-        sys.executable,
-        TARGET_SCRIPT,
-        "--seed",
-        str(seed),
-    ],
-    capture_output=True,
-    text=True,
-)
+        [
+            sys.executable,
+            TARGET_SCRIPT,
+            "--seed",
+            str(seed),
+        ],
+        capture_output=True,
+        text=True,
+    )
 
+    # نمایش خروجی کامل اجرای مدل
     print(result.stdout)
 
     if result.returncode != 0:
@@ -46,30 +47,44 @@ def run_seed(seed):
 
     output = result.stdout
 
+
+    # استخراج Random Negative Test AUPR
     rn_match = re.search(
-        r"Random Negative.*?Test AUPR:\s*([0-9.]+)",
+        r"Random Negative\s+.*?Test AUPR:\s+([0-9.]+)",
         output,
         re.S,
     )
 
+
+    # استخراج nnPU Test AUPR
     pu_match = re.search(
-        r"nnPU.*?Test AUPR:\s*([0-9.]+)",
+        r"nnPU\s+.*?Test AUPR:\s+([0-9.]+)",
         output,
         re.S,
     )
 
-    if not rn_match or not pu_match:
+
+    if not rn_match:
         raise RuntimeError(
-            "Could not parse results"
+            "Could not find Random Negative AUPR"
         )
+
+
+    if not pu_match:
+        raise RuntimeError(
+            "Could not find nnPU AUPR"
+        )
+
 
     rn_aupr = float(
         rn_match.group(1)
     )
 
+
     pu_aupr = float(
         pu_match.group(1)
     )
+
 
     RESULTS.append(
         {
@@ -86,21 +101,22 @@ def main():
     for seed in SEEDS:
         run_seed(seed)
 
+
     print("\n")
     print("=" * 80)
     print("SUMMARY")
     print("=" * 80)
 
-    print()
 
     rn_values = []
     pu_values = []
     delta_values = []
 
+
     for r in RESULTS:
 
         print(
-            f"Seed {r['seed']}"
+            f"\nSeed {r['seed']}"
         )
 
         print(
@@ -118,7 +134,6 @@ def main():
             f"{r['delta']:+.4f}"
         )
 
-        print()
 
         rn_values.append(
             r["random_negative"]
@@ -133,19 +148,23 @@ def main():
         )
 
 
+    print("\n")
     print("=" * 80)
     print("MEAN RESULTS")
     print("=" * 80)
+
 
     print(
         f"Random Negative mean AUPR: "
         f"{sum(rn_values)/len(rn_values):.4f}"
     )
 
+
     print(
         f"nnPU mean AUPR: "
         f"{sum(pu_values)/len(pu_values):.4f}"
     )
+
 
     print(
         f"Mean Delta: "
