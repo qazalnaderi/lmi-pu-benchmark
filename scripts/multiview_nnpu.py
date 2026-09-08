@@ -8,9 +8,9 @@ as an extra feature view is real signal or an artifact of leakage (the
 interaction matrix trivially encodes the labels themselves, so any SVD of
 it that has "seen" validation/test positives would leak the answer).
 
-No Hard Negative, no Reliable Negative, no extra retraining stages -- a
-single nnPU model per seed (with prior selection via validation AUPR only,
-the same procedure used by nnPU in the sibling baseline scripts).
+No Hard Negative, no Reliable Negative, no extra retraining stages. Each
+pre-declared class prior is trained and evaluated separately; proxy AUPR/AUROC
+are never used to select a prior or checkpoint.
 
 --------------------------------------------------------------------------
 LEAKAGE PREVENTION (the core point of this script)
@@ -58,13 +58,17 @@ import numpy as np
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
-
+from tqdm.auto import tqdm
 from sklearn.decomposition import TruncatedSVD
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import average_precision_score, roc_auc_score
 
+from lmi_pu.evaluation import evaluate_pu_scores
+from lmi_pu.pu_loss import nnpu_risk
+from lmi_pu.result_utils import (
+    save_seed_result,
+    save_summary,
+)
 # --------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------
@@ -79,7 +83,8 @@ EPOCHS = 15
 LR = 1e-3
 WEIGHT_DECAY = 1e-5
 
-CANDIDATE_PRIORS = [0.05, 0.10, 0.15]   # validation-only selection
+CANDIDATE_PRIORS = [0.05, 0.10, 0.15]
+EVALUATION_KS = (10, 50, 100, 500)
 NNPU_BETA = 0.0
 NNPU_GAMMA = 1.0
 
@@ -265,8 +270,8 @@ def build_pair_features(mi_sim_embed, lnc_sim_embed, mi_ml_embed, lnc_ml_embed, 
 
     X = np.concatenate([mi_repeated, lnc_tiled], axis=1).astype(np.float32)
     print(f"[features] multi-view pair feature matrix X: {X.shape} "
-          f"(= [{mi_sim_embed.shape[1]}-d LS-view | {mi_ml_embed.shape[1]}-d ML-view] miRNA "
-          f"+ [{lnc_sim_embed.shape[1]}-d MS-view | {lnc_ml_embed.shape[1]}-d ML-view] lncRNA)")
+          f"(= [{mi_sim_embed.shape[1]}-d MS-view | {mi_ml_embed.shape[1]}-d ML-view] miRNA "
+          f"+ [{lnc_sim_embed.shape[1]}-d LS-view | {lnc_ml_embed.shape[1]}-d ML-view] lncRNA)")
     return X
 
 
@@ -292,46 +297,73 @@ def make_model(in_dim: int, seed: int) -> PairClassifier:
 
 
 @torch.no_grad()
-def predict_proba(model: nn.Module, X: np.ndarray, batch_size: int = 4096) -> np.ndarray:
+def predict_logits(model: nn.Module, X: np.ndarray, batch_size: int = 4096) -> np.ndarray:
     model.eval()
-    probs = []
+    outputs = []
     X_t = torch.from_numpy(X)
     for i in range(0, len(X_t), batch_size):
         batch = X_t[i:i + batch_size].to(DEVICE)
-        logits = model(batch)
-        probs.append(torch.sigmoid(logits).cpu().numpy())
-    return np.concatenate(probs)
+        outputs.append(model(batch).cpu().numpy())
+    return np.concatenate(outputs)
+
+
+def predict_proba(model: nn.Module, X: np.ndarray, batch_size: int = 4096) -> np.ndarray:
+    logits = torch.from_numpy(predict_logits(model, X, batch_size=batch_size))
+    return torch.sigmoid(logits).numpy()
 
 
 def evaluate(model: nn.Module, X_pos: np.ndarray, X_unl: np.ndarray):
-    X_eval = np.concatenate([X_pos, X_unl], axis=0)
-    y_eval = np.concatenate([np.ones(len(X_pos)), np.zeros(len(X_unl))])
-    probs = predict_proba(model, X_eval)
-    aupr = average_precision_score(y_eval, probs)
-    auc = roc_auc_score(y_eval, probs)
-    return aupr, auc
+    positive_scores = predict_proba(model, X_pos)
+    unlabeled_scores = predict_proba(model, X_unl)
+    return evaluate_pu_scores(
+        positive_scores=positive_scores,
+        unlabeled_scores=unlabeled_scores,
+        ks=EVALUATION_KS,
+    )
+
+
+def print_evaluation(label: str, metrics: dict, indent: str = "    ") -> None:
+    ranking = metrics["ranking_metrics"]
+    proxy = metrics["legacy_proxy_metrics"]
+
+    print(f"{indent}{label} open-world known-positive ranking:")
+    for k in EVALUATION_KS:
+        key = f"recall_at_{k}"
+        if key in ranking:
+            print(f"{indent}  Recall@{k}: {ranking[key]:.4f}")
+    print(
+        f"{indent}  mean_positive_percentile_rank: "
+        f"{ranking['mean_positive_percentile_rank']:.4f}"
+    )
+    print(
+        f"{indent}  median_positive_percentile_rank: "
+        f"{ranking['median_positive_percentile_rank']:.4f}"
+    )
+    print(f"{indent}  proxy_aupr: {proxy['proxy_aupr']:.4f}")
+    print(f"{indent}  proxy_auroc: {proxy['proxy_auroc']:.4f}")
+    print(f"{indent}  Proxy note: {proxy['note']}")
 
 
 # ==========================================================================
 # nnPU
 # ==========================================================================
-def nnpu_loss(pos_logits, unl_logits, prior, beta=NNPU_BETA, gamma=NNPU_GAMMA):
-    loss_pos_as_pos = F.softplus(-pos_logits)
-    loss_pos_as_neg = F.softplus(pos_logits)
-    loss_unl_as_neg = F.softplus(unl_logits)
-
-    R_p_plus = prior * loss_pos_as_pos.mean()
-    R_p_minus = prior * loss_pos_as_neg.mean()
-    R_u_minus = loss_unl_as_neg.mean()
-    negative_risk = R_u_minus - R_p_minus
-
-    if negative_risk.item() < -beta:
-        loss = -gamma * negative_risk
-        reported = (R_p_plus - beta).item()
-    else:
-        loss = R_p_plus + negative_risk
-        reported = loss.item()
-    return loss, reported
+def validation_nnpu_risk(
+    model: nn.Module,
+    X_pos_val: np.ndarray,
+    X_unl_val: np.ndarray,
+    prior: float,
+) -> float:
+    """Compute the canonical nnPU objective on one fixed validation P/U pool."""
+    pos_logits = torch.from_numpy(predict_logits(model, X_pos_val))
+    unl_logits = torch.from_numpy(predict_logits(model, X_unl_val))
+    objective, _negative_risk = nnpu_risk(
+        pos_logits,
+        unl_logits,
+        class_prior=prior,
+        beta=NNPU_BETA,
+        gamma=NNPU_GAMMA,
+    )
+    return float(objective.item())
 
 
 def train_nnpu_single(X, splits, prior, seed, epochs=EPOCHS):
@@ -355,10 +387,14 @@ def train_nnpu_single(X, splits, prior, seed, epochs=EPOCHS):
     X_pos_val = X[splits["pos_val"]]
     X_unl_val = X[splits["unl_val"]]
 
-    best_val_aupr = -1.0
+    best_val_pu_risk = float("inf")
     best_state = None
 
-    for epoch in range(1, epochs + 1):
+    for epoch in tqdm(
+        range(1, epochs + 1),
+        desc=f"seed={seed} prior={prior:.2f}",
+        leave=False
+    ):
         model.train()
         pos_iter = itertools.cycle(pos_loader)
         total_loss, n_batches = 0.0, 0
@@ -366,39 +402,56 @@ def train_nnpu_single(X, splits, prior, seed, epochs=EPOCHS):
             (pos_xb,) = next(pos_iter)
             unl_xb, pos_xb = unl_xb.to(DEVICE), pos_xb.to(DEVICE)
             opt.zero_grad()
-            loss, reported = nnpu_loss(model(pos_xb), model(unl_xb), prior)
-            loss.backward()
+            objective, _negative_risk = nnpu_risk(
+                model(pos_xb),
+                model(unl_xb),
+                class_prior=prior,
+                beta=NNPU_BETA,
+                gamma=NNPU_GAMMA,
+            )
+            objective.backward()
             opt.step()
-            total_loss += reported
+            total_loss += float(objective.detach().item())
             n_batches += 1
         total_loss /= max(1, n_batches)
 
-        val_aupr, val_auc = evaluate(model, X_pos_val, X_unl_val)
-        if val_aupr > best_val_aupr:
-            best_val_aupr = val_aupr
+        val_pu_risk = validation_nnpu_risk(model, X_pos_val, X_unl_val, prior)
+        if val_pu_risk < best_val_pu_risk:
+            best_val_pu_risk = val_pu_risk
             best_state = {k: v.clone() for k, v in model.state_dict().items()}
 
         if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
-            print(f"    [nnPU prior={prior:.2f}] epoch {epoch:3d} | pu_risk={total_loss:.4f} "
-                  f"| val_AUPR={val_aupr:.4f} | val_AUC={val_auc:.4f}")
+            print(
+                f"    [nnPU prior={prior:.2f}] epoch {epoch:3d} "
+                f"| train_nnpu_objective={total_loss:.4f} "
+                f"| val_pu_risk={val_pu_risk:.4f}"
+            )
 
     model.load_state_dict(best_state)
-    final_val_aupr, final_val_auc = evaluate(model, X_pos_val, X_unl_val)
-    return model, final_val_aupr, final_val_auc
+    final_val_metrics = evaluate(model, X_pos_val, X_unl_val)
+    return model, best_val_pu_risk, final_val_metrics
 
 
 def run_nnpu(X, splits, seed):
-    print(f"\n  [nnPU seed={seed}] sweeping priors {CANDIDATE_PRIORS} (validation-only selection)")
+    print(
+        f"\n  [nnPU seed={seed}] running pre-declared priors "
+        f"{CANDIDATE_PRIORS} independently (no prior selection)"
+    )
     results = {}
     for prior in CANDIDATE_PRIORS:
-        model, val_aupr, val_auc = train_nnpu_single(X, splits, prior, seed)
-        results[prior] = dict(model=model, val_aupr=val_aupr, val_auc=val_auc)
-    best_prior = max(results, key=lambda p: results[p]["val_aupr"])
-    for prior in CANDIDATE_PRIORS:
-        marker = "  <-- selected" if prior == best_prior else ""
-        r = results[prior]
-        print(f"    prior={prior:.2f} | val_AUPR={r['val_aupr']:.4f} | val_AUC={r['val_auc']:.4f}{marker}")
-    return results[best_prior]["model"], best_prior, results[best_prior]["val_aupr"], results[best_prior]["val_auc"]
+        model, val_pu_risk, val_metrics = train_nnpu_single(
+            X, splits, prior, seed
+        )
+        results[prior] = dict(
+            model=model,
+            val_pu_risk=val_pu_risk,
+            val_metrics=val_metrics,
+        )
+        print(
+            f"\n    prior={prior:.2f} | checkpoint selected by minimum "
+            f"val_pu_risk={val_pu_risk:.4f}"
+        )
+    return results
 
 
 # ==========================================================================
@@ -428,15 +481,24 @@ def run_one_seed(ML, mi_sim_embed, lnc_sim_embed, seed):
 
     X_pos_test, X_unl_test = X[splits["pos_test"]], X[splits["unl_test"]]
 
-    pu_model, best_prior, val_aupr, val_auc = run_nnpu(X, splits, seed)
-    test_aupr, test_auc = evaluate(pu_model, X_pos_test, X_unl_test)
+    prior_results = run_nnpu(X, splits, seed)
+    seed_results = {}
+    for prior in CANDIDATE_PRIORS:
+        result = prior_results[prior]
+        test_metrics = evaluate(result["model"], X_pos_test, X_unl_test)
 
-    print(f"\n  [seed={seed}] nnPU (multi-view) | prior={best_prior:.2f} "
-          f"| val_AUPR={val_aupr:.4f} val_AUC={val_auc:.4f} "
-          f"| test_AUPR={test_aupr:.4f} test_AUC={test_auc:.4f}")
+        print(f"\n  [seed={seed}] nnPU (multi-view) | prior={prior:.2f}")
+        print(f"    checkpoint val_pu_risk: {result['val_pu_risk']:.4f}")
+        print_evaluation("Validation", result["val_metrics"])
+        print_evaluation("Test", test_metrics)
 
-    return dict(prior=best_prior, val_aupr=val_aupr, val_auc=val_auc,
-                test_aupr=test_aupr, test_auc=test_auc)
+        seed_results[prior] = dict(
+            val_pu_risk=result["val_pu_risk"],
+            val_metrics=result["val_metrics"],
+            test_metrics=test_metrics,
+        )
+
+    return seed_results
 
 
 def mean_std(values):
@@ -453,36 +515,58 @@ def main():
     ML, LS, MS = load_dataset(search_root=".")
     mi_sim_embed, lnc_sim_embed = build_similarity_views(LS, MS, embed_dim=SIM_EMBED_DIM)
 
-    all_results = [run_one_seed(ML, mi_sim_embed, lnc_sim_embed, seed) for seed in SEEDS]
+    all_results = []
 
-    test_aupr = [r["test_aupr"] for r in all_results]
-    test_auc = [r["test_auc"] for r in all_results]
-    priors_used = [r["prior"] for r in all_results]
+    for seed in SEEDS:
+        seed_result = run_one_seed(
+            ML,
+            mi_sim_embed,
+            lnc_sim_embed,
+            seed
+        )
 
-    aupr_m, aupr_s = mean_std(test_aupr)
-    auc_m, auc_s = mean_std(test_auc)
+        all_results.append(seed_result)
+
+        save_seed_result(
+            experiment_name="multiview_nnPU",
+            seed=seed,
+            results=seed_result,
+            output_dir="results/multiview_nnpu",
+        )
 
     print("\n" + "=" * 60)
     print(f"FINAL RESULTS (mean +/- std over seeds {SEEDS})")
     print("=" * 60)
-    print(f"\nMulti-view + nnPU  (selected priors per seed: {priors_used})")
-    print(f"  Test AUPR: {aupr_m:.4f} +/- {aupr_s:.4f}")
-    print(f"  Test AUC:  {auc_m:.4f} +/- {auc_s:.4f}")
+
+    for prior in CANDIDATE_PRIORS:
+        test_metrics = [seed_result[prior]["test_metrics"] for seed_result in all_results]
+        ranking_keys = list(test_metrics[0]["ranking_metrics"])
+
+        print(f"\nMulti-view + nnPU | pre-declared prior={prior:.2f}")
+        print("  Primary open-world known-positive ranking metrics:")
+        for key in ranking_keys:
+            values = [m["ranking_metrics"][key] for m in test_metrics]
+            metric_mean, metric_std = mean_std(values)
+            label = key.replace("recall_at_", "Recall@")
+            print(f"    {label}: {metric_mean:.4f} +/- {metric_std:.4f}")
+
+        print("  Legacy closed-world proxy metrics (U temporarily coded as 0):")
+        for key in ("proxy_aupr", "proxy_auroc"):
+            values = [m["legacy_proxy_metrics"][key] for m in test_metrics]
+            metric_mean, metric_std = mean_std(values)
+            print(f"    {key}: {metric_mean:.4f} +/- {metric_std:.4f}")
 
     print("\n" + "-" * 60)
-    print("METHODOLOGICAL NOTE")
-    print("-" * 60)
-    print(
-        "The ML-matrix view was fit exclusively on ML_train_only, an interaction\n"
-        "matrix with validation and test positive positions forced to zero (and\n"
-        "this was asserted in code before training). If Test AUPR here is still\n"
-        "dramatically higher than the LS/MS-only nnPU baseline (~0.227), that is\n"
-        "evidence the multi-view signal is real rather than a leakage artifact --\n"
-        "conversely, if it collapses toward the LS/MS-only baseline once leakage\n"
-        "is removed, the earlier high score was very likely leakage-driven.\n"
-        "Test 'negatives' remain unlabeled pairs scored as negative for benchmark\n"
-        "purposes only; some may be undiscovered true interactions."
+    save_summary(
+    experiment_name="multiview_nnPU",
+    all_results=all_results,
+    output_dir="results/multiview_nnpu",
     )
+
+    print(
+        "\n[results] saved to results/multiview_nnpu/"
+    )
+        
 
 
 if __name__ == "__main__":
