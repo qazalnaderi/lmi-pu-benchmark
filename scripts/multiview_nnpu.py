@@ -1,5 +1,5 @@
 """
-scripts/multiview_only_nnpu.py
+scripts/multiview_nnpu.py
 
 Clean experiment: Multi-view features + nnPU ONLY.
 
@@ -43,26 +43,36 @@ The script asserts that every validation/test positive position is zero in
 ML_train_only before proceeding, and that no validation/test pair index
 was used when constructing ML_train_only.
 
-Same dataset, same split strategy (70/15/15 for positives and for
-unlabeled, independently), same nnPU model, same seeds [42, 123, 2026] as
-the sibling baseline scripts.
+Split, feature pipeline and model architecture are now imported from
+lmi_pu.benchmark_core, so future controlled baselines can use identical inputs.
+Seeds remain [42, 123, 2026]. The legacy baseline files are not yet controlled.
 
 Run:
-    python scripts/multiview_only_nnpu.py
+    python scripts/multiview_nnpu.py
 """
 
-import os
-import random
 import itertools
+from pathlib import Path
 import numpy as np
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 from tqdm.auto import tqdm
-from sklearn.decomposition import TruncatedSVD
-from sklearn.model_selection import train_test_split
 
+from lmi_pu.benchmark_core import (
+    DEFAULT_SEEDS,
+    SIM_EMBED_DIM,
+    ML_EMBED_DIM,
+    build_similarity_views,
+    split_pair_indices,
+    build_ml_train_only,
+    build_ml_view,
+    build_pair_features,
+    load_matrices,
+    make_model,
+    set_seed,
+)
 from lmi_pu.evaluation import evaluate_pu_scores
 from lmi_pu.pu_loss import nnpu_risk
 from lmi_pu.result_utils import (
@@ -72,12 +82,7 @@ from lmi_pu.result_utils import (
 # --------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------
-SEEDS = [42, 123, 2026]
-
-SIM_EMBED_DIM = 32     # LS / MS view embedding dimension
-ML_EMBED_DIM = 16      # ML-matrix view embedding dimension
-
-HIDDEN_DIM = 64
+SEEDS = list(DEFAULT_SEEDS)
 BATCH_SIZE = 1024
 EPOCHS = 15
 LR = 1e-3
@@ -88,212 +93,25 @@ EVALUATION_KS = (10, 50, 100, 500)
 NNPU_BETA = 0.0
 NNPU_GAMMA = 1.0
 
-TRAIN_FRAC = 0.70
-VAL_FRAC = 0.15
-TEST_FRAC = 0.15
-assert abs(TRAIN_FRAC + VAL_FRAC + TEST_FRAC - 1.0) < 1e-9
+# Explicit, shared source directory; no recursive first-match file selection.
+DATA_DIR = Path("data/raw/spmlmi/data.part1/data")
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-
-
-# ==========================================================================
-# Data loading
-# ==========================================================================
-def find_file(filename: str, search_root: str = ".") -> str:
-    for root, _dirs, files in os.walk(search_root):
-        if filename in files:
-            return os.path.join(root, filename)
-    raise FileNotFoundError(
-        f"Could not locate '{filename}' anywhere under '{os.path.abspath(search_root)}'. "
-        f"Expected it under a path such as data/raw/spmlmi/{filename}."
-    )
-
-
-def load_matrix(path: str) -> np.ndarray:
-    try:
-        return np.loadtxt(path)
-    except ValueError:
-        import pandas as pd
-        return pd.read_csv(path, sep=r"\s+", header=None).values.astype(float)
-
-
-def load_dataset(search_root: str = "."):
-    ml_path = find_file("ML_matrix.txt", search_root)
-    ls_path = find_file("LS.txt", search_root)
-    ms_path = find_file("MS.txt", search_root)
-
-    print(f"[data] ML_matrix.txt -> {ml_path}")
-    print(f"[data] LS.txt        -> {ls_path}")
-    print(f"[data] MS.txt        -> {ms_path}")
-
-    ML = load_matrix(ml_path)
-    LS = load_matrix(ls_path)
-    MS = load_matrix(ms_path)
-
-    n_mi, n_lnc = ML.shape
-    assert LS.shape == (n_lnc, n_lnc), f"LS shape {LS.shape} != ({n_lnc},{n_lnc})"
-    assert MS.shape == (n_mi, n_mi), f"MS shape {MS.shape} != ({n_mi},{n_mi})"
-
-    uniq = set(np.unique(ML).tolist())
-    assert uniq <= {0.0, 1.0}, f"ML_matrix must be binary, found values: {uniq}"
-
-    print(f"[data] n_miRNA={n_mi}, n_lncRNA={n_lnc}")
+# ============================================================================
+# Shared benchmark inputs
+# ============================================================================
+def load_dataset():
+    """Load the exact SPMLMI files used by every controlled benchmark method."""
+    print(f"[data] source directory -> {DATA_DIR.resolve()}")
+    ML, LS, MS = load_matrices(DATA_DIR)
+    print(f"[data] n_miRNA={ML.shape[0]}, n_lncRNA={ML.shape[1]}")
     print(f"[data] known positives = {int(ML.sum())}")
     print(f"[data] unlabeled pairs = {int((ML == 0).sum())}")
     print(f"[data] total pairs     = {ML.size}")
     print(f"[data] observed positive density = {ML.mean():.4f}")
-
     return ML, LS, MS
-
-
-# ==========================================================================
-# Label-free similarity views (LS, MS) -- fit once, independent of split
-# ==========================================================================
-def build_similarity_views(LS: np.ndarray, MS: np.ndarray, embed_dim: int = SIM_EMBED_DIM):
-    n_lnc = LS.shape[0]
-    n_mi = MS.shape[0]
-
-    lnc_dim = min(embed_dim, n_lnc - 1) if n_lnc > 1 else 1
-    mi_dim = min(embed_dim, n_mi - 1) if n_mi > 1 else 1
-    if lnc_dim != embed_dim or mi_dim != embed_dim:
-        print(f"[features] WARNING: matrix too small for embed_dim={embed_dim}, "
-              f"using lnc_dim={lnc_dim}, mi_dim={mi_dim} instead.")
-
-    svd_lnc = TruncatedSVD(n_components=lnc_dim, random_state=0)
-    lnc_sim_embed = svd_lnc.fit_transform(LS)     # (n_lnc, lnc_dim)
-
-    svd_mi = TruncatedSVD(n_components=mi_dim, random_state=0)
-    mi_sim_embed = svd_mi.fit_transform(MS)       # (n_mi, mi_dim)
-
-    print(f"[features] LS-view lncRNA embedding: {lnc_sim_embed.shape}")
-    print(f"[features] MS-view miRNA  embedding: {mi_sim_embed.shape}")
-
-    return mi_sim_embed, lnc_sim_embed
-
-
-# ==========================================================================
-# Split positive / unlabeled pair indices (must happen BEFORE the ML view
-# is built, since the ML view is label-derived)
-# ==========================================================================
-def split_indices(y: np.ndarray, seed: int):
-    pos_idx = np.where(y == 1.0)[0]
-    unl_idx = np.where(y == 0.0)[0]
-
-    pos_train, pos_tmp = train_test_split(pos_idx, train_size=TRAIN_FRAC, random_state=seed, shuffle=True)
-    pos_val, pos_test = train_test_split(pos_tmp, train_size=VAL_FRAC / (VAL_FRAC + TEST_FRAC),
-                                          random_state=seed, shuffle=True)
-
-    unl_train, unl_tmp = train_test_split(unl_idx, train_size=TRAIN_FRAC, random_state=seed, shuffle=True)
-    unl_val, unl_test = train_test_split(unl_tmp, train_size=VAL_FRAC / (VAL_FRAC + TEST_FRAC),
-                                          random_state=seed, shuffle=True)
-
-    splits = dict(
-        pos_train=pos_train, pos_val=pos_val, pos_test=pos_test,
-        unl_train=unl_train, unl_val=unl_val, unl_test=unl_test,
-    )
-
-    print(f"\n[split seed={seed}] positives: train={len(pos_train)} val={len(pos_val)} test={len(pos_test)}")
-    print(f"[split seed={seed}] unlabeled : train={len(unl_train)} val={len(unl_val)} test={len(unl_test)}")
-
-    all_groups = [pos_train, pos_val, pos_test, unl_train, unl_val, unl_test]
-    for g in all_groups:
-        assert len(g) == len(np.unique(g)), "duplicate indices found inside a single split"
-
-    names = ["pos_train", "pos_val", "pos_test", "unl_train", "unl_val", "unl_test"]
-    for a, b in itertools.combinations(names, 2):
-        overlap = np.intersect1d(splits[a], splits[b])
-        assert overlap.size == 0, f"leakage detected between {a} and {b} (seed={seed})"
-
-    return splits
-
-
-# ==========================================================================
-# ML-matrix (interaction) view -- MUST be fit on train-only positives
-# ==========================================================================
-def build_ml_train_only(ML: np.ndarray, pos_train_idx: np.ndarray,
-                         pos_val_idx: np.ndarray, pos_test_idx: np.ndarray) -> np.ndarray:
-    n_mi, n_lnc = ML.shape
-    ML_train_only = np.zeros_like(ML, dtype=np.float64)
-
-    rows, cols = np.unravel_index(pos_train_idx, (n_mi, n_lnc))
-    ML_train_only[rows, cols] = 1.0
-
-    # --- leakage assertions ---
-    flat = ML_train_only.flatten(order="C")
-    assert flat[pos_train_idx].sum() == len(pos_train_idx), \
-        "not all training positives were written into ML_train_only"
-    assert flat[pos_val_idx].sum() == 0, \
-        "LEAKAGE: a validation positive position is non-zero in ML_train_only"
-    assert flat[pos_test_idx].sum() == 0, \
-        "LEAKAGE: a test positive position is non-zero in ML_train_only"
-
-    print(f"[ML-view] ML_train_only built from {len(pos_train_idx)} training positives only "
-          f"(density={ML_train_only.mean():.5f}); validation/test positives confirmed absent.")
-
-    return ML_train_only
-
-
-def build_ml_view(ML_train_only: np.ndarray, embed_dim: int = ML_EMBED_DIM):
-    n_mi, n_lnc = ML_train_only.shape
-
-    k = min(embed_dim, n_mi - 1, n_lnc - 1)
-    k = max(k, 1)
-    if k != embed_dim:
-        print(f"[ML-view] WARNING: matrix too small for embed_dim={embed_dim}, using k={k} instead.")
-
-    svd_ml = TruncatedSVD(n_components=k, random_state=0)
-    mi_ml_embed = svd_ml.fit_transform(ML_train_only)          # (n_mi, k), from U*S
-    lnc_ml_embed = svd_ml.components_.T                        # (n_lnc, k), from V
-
-    print(f"[ML-view] miRNA embedding (from ML_train_only): {mi_ml_embed.shape}")
-    print(f"[ML-view] lncRNA embedding (from ML_train_only): {lnc_ml_embed.shape}")
-
-    return mi_ml_embed, lnc_ml_embed
-
-
-# ==========================================================================
-# Assemble full multi-view pair features
-# ==========================================================================
-def build_pair_features(mi_sim_embed, lnc_sim_embed, mi_ml_embed, lnc_ml_embed, n_mi, n_lnc):
-    mi_full = np.concatenate([mi_sim_embed, mi_ml_embed], axis=1)     # (n_mi, 32+16)
-    lnc_full = np.concatenate([lnc_sim_embed, lnc_ml_embed], axis=1)  # (n_lnc, 32+16)
-
-    mi_repeated = np.repeat(mi_full, n_lnc, axis=0)
-    lnc_tiled = np.tile(lnc_full, (n_mi, 1))
-
-    X = np.concatenate([mi_repeated, lnc_tiled], axis=1).astype(np.float32)
-    print(f"[features] multi-view pair feature matrix X: {X.shape} "
-          f"(= [{mi_sim_embed.shape[1]}-d MS-view | {mi_ml_embed.shape[1]}-d ML-view] miRNA "
-          f"+ [{lnc_sim_embed.shape[1]}-d LS-view | {lnc_ml_embed.shape[1]}-d ML-view] lncRNA)")
-    return X
-
-
-# ==========================================================================
-# Shared model architecture
-# ==========================================================================
-class PairClassifier(nn.Module):
-    def __init__(self, in_dim: int, hidden: int = HIDDEN_DIM):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, hidden),
-            nn.ReLU(),
-            nn.Linear(hidden, 1),
-        )
-
-    def forward(self, x):
-        return self.net(x).squeeze(-1)
-
-
-def make_model(in_dim: int, seed: int) -> PairClassifier:
-    set_seed(seed)
-    return PairClassifier(in_dim=in_dim).to(DEVICE)
 
 
 @torch.no_grad()
@@ -372,7 +190,7 @@ def train_nnpu_single(X, splits, prior, seed, epochs=EPOCHS):
     X_pos_train = X[pos_train_idx]
     X_unl_train = X[unl_train_idx]
 
-    model = make_model(in_dim=X.shape[1], seed=seed)
+    model = make_model(in_dim=X.shape[1], seed=seed, device=DEVICE)
     opt = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
 
     pos_ds = TensorDataset(torch.from_numpy(X_pos_train))
@@ -464,20 +282,33 @@ def run_one_seed(ML, mi_sim_embed, lnc_sim_embed, seed):
 
     set_seed(seed)
     n_mi, n_lnc = ML.shape
-    y = ML.flatten(order="C").astype(np.float32)
 
-    # Split FIRST, before touching the label-derived ML view.
-    splits = split_indices(y, seed=seed)
+    # All benchmark methods must use the same exact pair IDs.
+    splits = split_pair_indices(ML, seed=seed)
+    print(f"[split seed={seed}] positives: "
+          f"train={len(splits['pos_train'])} "
+          f"val={len(splits['pos_val'])} test={len(splits['pos_test'])}")
+    print(f"[split seed={seed}] unlabeled: "
+          f"train={len(splits['unl_train'])} "
+          f"val={len(splits['unl_val'])} test={len(splits['unl_test'])}")
 
-    # Build the ML view using ONLY training positives.
-    ML_train_only = build_ml_train_only(
-        ML, splits["pos_train"], splits["pos_val"], splits["pos_test"]
+    # The interaction-derived view sees ONLY train positives.
+    ML_train_only = build_ml_train_only(ML, splits)
+    mi_ml_embed, lnc_ml_embed = build_ml_view(
+        ML_train_only, embed_dim=ML_EMBED_DIM
     )
-    mi_ml_embed, lnc_ml_embed = build_ml_view(ML_train_only, embed_dim=ML_EMBED_DIM)
+    assert ML_train_only.ravel(order="C")[splits["pos_val"]].sum() == 0
+    assert ML_train_only.ravel(order="C")[splits["pos_test"]].sum() == 0
 
-    # Assemble full multi-view features for every pair.
-    X = build_pair_features(mi_sim_embed, lnc_sim_embed, mi_ml_embed, lnc_ml_embed, n_mi, n_lnc)
-    assert X.shape[0] == n_mi * n_lnc
+    # Shared, unchanged LS/MS + train-only ML feature construction.
+    X = build_pair_features(
+        mi_sim_embed, lnc_sim_embed, mi_ml_embed, lnc_ml_embed
+    )
+    expected_dim = (
+        mi_sim_embed.shape[1] + lnc_sim_embed.shape[1]
+        + mi_ml_embed.shape[1] + lnc_ml_embed.shape[1]
+    )
+    assert X.shape == (n_mi * n_lnc, expected_dim), X.shape
 
     X_pos_test, X_unl_test = X[splits["pos_test"]], X[splits["unl_test"]]
 
@@ -512,7 +343,7 @@ def main():
     print("Leakage-check experiment for lncRNA-miRNA Interaction Prediction")
     print("=" * 60)
 
-    ML, LS, MS = load_dataset(search_root=".")
+    ML, LS, MS = load_dataset()
     mi_sim_embed, lnc_sim_embed = build_similarity_views(LS, MS, embed_dim=SIM_EMBED_DIM)
 
     all_results = []
@@ -558,9 +389,9 @@ def main():
 
     print("\n" + "-" * 60)
     save_summary(
-    experiment_name="multiview_nnPU",
-    all_results=all_results,
-    output_dir="results/multiview_nnpu",
+        experiment_name="multiview_nnPU",
+        all_results=all_results,
+        output_dir="results/multiview_nnpu",
     )
 
     print(
