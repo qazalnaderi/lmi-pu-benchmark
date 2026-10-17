@@ -182,7 +182,7 @@ def build_ml_train_only(
 ) -> np.ndarray:
     """Write only TRAINING-positive edges into the feature interaction view."""
     validate_splits(ml, splits)
-    train = np.zeros_like(ml, dtype=np.float64)
+    train = np.zeros(ml.shape, dtype=np.float64, order="C")
     flat = train.ravel(order="C")
     flat[splits["pos_train"]] = 1.0
     if not (flat[splits["pos_train"]] == 1.0).all():

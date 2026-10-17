@@ -166,23 +166,34 @@ def print_evaluation(label: str, metrics: dict, indent: str = "    ") -> None:
 # nnPU
 # ==========================================================================
 def validation_nnpu_risk(
-    model: nn.Module,
-    X_pos_val: np.ndarray,
-    X_unl_val: np.ndarray,
-    prior: float,
-) -> float:
-    """Compute the canonical nnPU objective on one fixed validation P/U pool."""
-    pos_logits = torch.from_numpy(predict_logits(model, X_pos_val))
-    unl_logits = torch.from_numpy(predict_logits(model, X_unl_val))
-    objective, _negative_risk = nnpu_risk(
-        pos_logits,
-        unl_logits,
-        class_prior=prior,
-        beta=NNPU_BETA,
-        gamma=NNPU_GAMMA,
+    model,
+    X_pos_val,
+    X_unl_val,
+    prior,
+):
+    pos_logits = torch.from_numpy(
+        predict_logits(model, X_pos_val)
     )
-    return float(objective.item())
 
+    unl_logits = torch.from_numpy(
+        predict_logits(model, X_unl_val)
+    )
+
+    positive_risk = (
+        prior
+        * torch.nn.functional.softplus(-pos_logits).mean()
+    )
+
+    negative_risk = (
+        torch.nn.functional.softplus(unl_logits).mean()
+        - prior
+        * torch.nn.functional.softplus(pos_logits).mean()
+    )
+
+    # Standard non-negative PU risk for checkpoint selection.
+    risk = positive_risk + negative_risk.clamp_min(0.0)
+
+    return float(risk.item())
 
 def train_nnpu_single(X, splits, prior, seed, epochs=EPOCHS):
     pos_train_idx = splits["pos_train"]
