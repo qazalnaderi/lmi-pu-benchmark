@@ -23,7 +23,7 @@ from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, TensorDataset
 
 
-SEEDS = [42, 123, 2026]
+SEEDS = [42]
 
 # Same per-node dimension as the ML_train_only SVD baseline.
 NODE2VEC_DIM = 16
