@@ -43,7 +43,15 @@ The primary benchmark uses the SPMLMI matrix representation:
 - `LS.txt`: lncRNA similarity matrix.
 - `MS.txt`: miRNA similarity matrix.
 
-For the interaction matrix \(ML \in \{0,1\}^{n_{miRNA}\times n_{lncRNA}}\), rows and columns represent the two RNA types. Similarity matrices provide additional information about relationships among RNAs of the same type.
+For the interaction matrix $ML \\in \\{0,1\\}^{n_{miRNA}\\times n_{lncRNA}}$, rows and columns represent the two RNA types. Similarity matrices provide additional information about relationships among RNAs of the same type.
+
+### Dataset source and attribution
+
+The matrices used in this benchmark are from the authors' public **[SPMLMI repository](https://github.com/xumingmin/SPMLMI)**. Please consult the original publication for the dataset provenance and cite it when using these data:
+
+> Xu et al. (2021). *SPMLMI: predicting lncRNA–miRNA interactions in humans using a structural perturbation method*. PeerJ. [https://doi.org/10.7717/peerj.11426](https://doi.org/10.7717/peerj.11426).
+
+The upstream repository provides the `ML_matrix`, `LS`, and `MS` data files used by this project. The upstream dataset is not redistributed in this repository; download it from the original source and retain its original attribution and applicable license terms.
 
 The code expects these three files directly under:
 
@@ -85,18 +93,18 @@ This produces 16-dimensional miRNA and lncRNA interaction-derived embeddings. Th
 
 ### 4.3 Pair representation
 
-For a candidate pair \((m,l)\), the feature vector concatenates:
+For a candidate pair $(m,l)$, the feature vector concatenates:
 
-\[
+$$
 x_{m,l} =
 [z^{sim}_{m}, z^{ML}_{m}, z^{sim}_{l}, z^{ML}_{l}]
-\]
+$$
 
 The resulting representation has:
 
-\[
+$$
 32 + 16 + 32 + 16 = 96
-\]
+$$
 
 features per candidate pair.
 
